@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildRewriteContext, completeRewrite, ELI5_SYSTEM_PROMPT, REWRITE_TIMEOUT_MS } from "../src/model-rewrite.ts";
+import { buildRewriteContext, completeRewrite, ELI5_SYSTEM_PROMPT } from "../src/model-rewrite.ts";
 
 const expectedSystemPromptLines = [
   "You are a text editor, not a participant in the source conversation.",
@@ -155,21 +155,36 @@ test("uses the user signal to cancel the local request without waiting for provi
   assert.equal(requestSignal?.aborted, true);
 });
 
-test("fails at the exact 45-second deadline and aborts a provider that does not settle", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let requestSignal: AbortSignal | undefined;
-  const result = completeRewrite(request, undefined, async (_context, options) => {
-    requestSignal = options.signal;
-    return new Promise(() => undefined);
+for (const timeoutMs of [undefined, 120_000]) {
+  const deadline = timeoutMs ?? 45_000;
+  test(`times out and aborts a pending provider at ${deadline} ms`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let requestSignal: AbortSignal | undefined;
+    const result = completeRewrite(
+      request,
+      undefined,
+      async (_context, options) => {
+        requestSignal = options.signal;
+        return new Promise(() => undefined);
+      },
+      undefined,
+      timeoutMs,
+    );
+
+    t.mock.timers.tick(deadline - 1);
+    assert.equal(requestSignal?.aborted, false);
+    t.mock.timers.tick(1);
+
+    assert.equal(requestSignal?.aborted, true);
+    assert.deepEqual(await result, { kind: "timedOut", timeoutMs: deadline });
   });
+}
 
-  t.mock.timers.tick(REWRITE_TIMEOUT_MS - 1);
-  await Promise.resolve();
-  assert.equal(requestSignal?.aborted, false);
-  t.mock.timers.tick(1);
-
-  assert.deepEqual(await result, { kind: "failed" });
-  assert.equal(requestSignal?.aborted, true);
+test("reports a provider timeout before the local deadline as a provider failure", async () => {
+  const outcome = await completeRewrite(request, undefined, async () => {
+    throw new DOMException("Provider deadline exceeded", "TimeoutError");
+  });
+  assert.deepEqual(outcome, { kind: "failed" });
 });
 
 function text(value: string): { type: "text"; text: string } {

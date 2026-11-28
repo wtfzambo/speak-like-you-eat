@@ -6,7 +6,11 @@ const REWRITE_REMINDER = "Rewrite the target above. Return only its rewritten te
 const ELI5_REMINDER =
   "Rewrite the target above using the structure from your instructions. Return only the rewritten text.";
 
-export type RewriteOutcome = { kind: "success"; display: string } | { kind: "cancelled" } | { kind: "failed" };
+export type RewriteOutcome =
+  | { kind: "success"; display: string }
+  | { kind: "cancelled" }
+  | { kind: "timedOut"; timeoutMs: number }
+  | { kind: "failed" };
 
 type RewriteContext = {
   systemPrompt: string;
@@ -104,6 +108,7 @@ export async function completeRewrite(
   userSignal: AbortSignal | undefined,
   complete: CompleteRewrite,
   systemPrompt?: string,
+  timeoutMs = REWRITE_TIMEOUT_MS,
 ): Promise<RewriteOutcome> {
   if (userSignal?.aborted) {
     return { kind: "cancelled" };
@@ -136,19 +141,16 @@ export async function completeRewrite(
       removeUserAbortListener = () => userSignal.removeEventListener("abort", cancel);
     });
 
-    const timeoutFailure = new Promise<{ kind: "timedOut" }>((resolve) => {
+    const timeoutFailure = new Promise<{ kind: "timedOut"; timeoutMs: number }>((resolve) => {
       timeout = setTimeout(() => {
-        resolve({ kind: "timedOut" });
+        resolve({ kind: "timedOut", timeoutMs });
         requestController.abort();
-      }, REWRITE_TIMEOUT_MS);
+      }, timeoutMs);
     });
 
     const result = await Promise.race([completion, userCancellation, timeoutFailure]);
-    if (result.kind === "cancelled") {
+    if (result.kind !== "completed") {
       return result;
-    }
-    if (result.kind === "timedOut" || result.kind === "failed") {
-      return { kind: "failed" };
     }
 
     const display = getRewriteText(result.response);

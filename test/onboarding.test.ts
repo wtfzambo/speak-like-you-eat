@@ -172,6 +172,7 @@ test("/slye model writes the selected trusted project configuration", async (t) 
   });
 
   const chosen = model("openai", "gpt-5");
+  await writeConfigAtomically(join(directory, "agent", CONFIG_FILENAME), { enabled: false, rewriteTimeoutMs: 90_000 });
   const extension = createExtension();
   const { context, notifications } = createContext({
     cwd: join(directory, "project"),
@@ -442,7 +443,7 @@ test("/slye off updates only the trusted project configuration that takes preced
   const globalConfig = { enabled: true, model: { provider: "global", id: "model" } } as const;
   const projectModel = { provider: "project", id: "model" } as const;
   await writeConfigAtomically(globalPath, globalConfig);
-  await writeConfigAtomically(projectPath, { enabled: true, model: projectModel });
+  await writeConfigAtomically(projectPath, { enabled: true, model: projectModel, rewriteTimeoutMs: 90_000 });
   const globalContents = await readFile(globalPath, "utf8");
 
   const extension = createExtension();
@@ -452,7 +453,7 @@ test("/slye off updates only the trusted project configuration that takes preced
   assert.deepEqual(await readConfig(projectPath), {
     kind: "valid",
     path: projectPath,
-    config: { enabled: false, model: projectModel },
+    config: { enabled: false, model: projectModel, rewriteTimeoutMs: 90_000 },
   });
   assert.equal(await readFile(globalPath, "utf8"), globalContents);
   assert.deepEqual(notifications, [
@@ -476,7 +477,7 @@ test("/slye on restores a usable trusted project model without opening a picker"
   const projectPath = join(projectDirectory, CONFIG_DIR_NAME, CONFIG_FILENAME);
   const projectModel = { provider: "project", id: "model" } as const;
   await writeConfigAtomically(globalPath, { enabled: false, model: { provider: "global", id: "model" } });
-  await writeConfigAtomically(projectPath, { enabled: false, model: projectModel });
+  await writeConfigAtomically(projectPath, { enabled: false, model: projectModel, rewriteTimeoutMs: 120_000 });
   const globalContents = await readFile(globalPath, "utf8");
 
   const extension = createExtension();
@@ -497,7 +498,7 @@ test("/slye on restores a usable trusted project model without opening a picker"
   assert.deepEqual(await readConfig(projectPath), {
     kind: "valid",
     path: projectPath,
-    config: { enabled: true, model: projectModel },
+    config: { enabled: true, model: projectModel, rewriteTimeoutMs: 120_000 },
   });
   assert.equal(await readFile(globalPath, "utf8"), globalContents);
   assert.deepEqual(notifications, [
@@ -606,8 +607,16 @@ test("global model selection removes a confirmed trusted project file and preser
   const projectDirectory = join(directory, "project");
   const globalPath = join(agentDirectory, CONFIG_FILENAME);
   const projectPath = join(projectDirectory, CONFIG_DIR_NAME, CONFIG_FILENAME);
-  await writeConfigAtomically(globalPath, { enabled: false, model: { provider: "global", id: "old" } });
-  await writeConfigAtomically(projectPath, { enabled: true, model: { provider: "project", id: "old" } });
+  await writeConfigAtomically(globalPath, {
+    enabled: false,
+    model: { provider: "global", id: "old" },
+    rewriteTimeoutMs: 90_000,
+  });
+  await writeConfigAtomically(projectPath, {
+    enabled: true,
+    model: { provider: "project", id: "old" },
+    rewriteTimeoutMs: 120_000,
+  });
   const globalContents = await readFile(globalPath, "utf8");
   const projectContents = await readFile(projectPath, "utf8");
 
@@ -641,7 +650,7 @@ test("global model selection removes a confirmed trusted project file and preser
   assert.deepEqual(await readConfig(globalPath), {
     kind: "valid",
     path: globalPath,
-    config: { enabled: true, model: { provider: "openai", id: "gpt-5" } },
+    config: { enabled: true, model: { provider: "openai", id: "gpt-5" }, rewriteTimeoutMs: 90_000 },
   });
   assert.equal((await readConfig(projectPath)).kind, "missing");
   assert.deepEqual(confirmed.notifications, [
