@@ -1,7 +1,7 @@
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Box, type Component, Text } from "@earendil-works/pi-tui";
-import speakLikeYouEat from "./index.ts";
+import { Box, type Component, isKeyRelease, matchesKey, Text } from "@earendil-works/pi-tui";
+import speakLikeYouEat, { REWRITE_WORKING_MESSAGE, type WithAutomaticRewriteProgress } from "./index.ts";
 import { buildLabelledHeadingLine } from "./tabs.ts";
 
 const REWRITE_ENTRY_TYPE = "slye.rewrite";
@@ -80,8 +80,32 @@ type OmpRuntimeApi = {
 export default function speakLikeYouEatOmp(omp: ExtensionAPI): void {
   const runtime = omp as unknown as OmpRuntimeApi;
   registerOmpContextIsolation(runtime);
-  speakLikeYouEat(createOmpExtensionApi(runtime), { tabs: false });
+  speakLikeYouEat(createOmpExtensionApi(runtime), {
+    tabs: false,
+    withAutomaticRewriteProgress: withOmpRewriteProgress,
+  });
 }
+
+const withOmpRewriteProgress: WithAutomaticRewriteProgress = async (ctx, targetEntryId, rewrite) => {
+  // OMP removes the primary turn's loader before notifying agent_end handlers.
+  const widget = `slye.rewrite.${targetEntryId}`;
+  const cancel = new AbortController();
+  let unsubscribe: (() => void) | undefined;
+  try {
+    ctx.ui.setWidget(widget, [REWRITE_WORKING_MESSAGE]);
+    // OMP 18.14 has no agent_end signal. Leave input available to the composer.
+    if (!ctx.signal) {
+      unsubscribe = ctx.ui.onTerminalInput((data) => {
+        if (!isKeyRelease(data) && matchesKey(data, "escape")) cancel.abort();
+        return undefined;
+      });
+    }
+    return await rewrite(ctx.signal ?? cancel.signal);
+  } finally {
+    unsubscribe?.();
+    ctx.ui.setWidget(widget, undefined);
+  }
+};
 
 function createOmpExtensionApi(runtime: OmpRuntimeApi): ExtensionAPI {
   const on = runtime.on.bind(runtime);

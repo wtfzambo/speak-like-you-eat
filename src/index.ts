@@ -31,6 +31,7 @@ const MISSING_MODEL_GUIDANCE =
 const MODEL_SCOPE_ALL = "All projects";
 const MODEL_SCOPE_PROJECT = "This project only";
 const REWRITE_ENTRY_TYPE = "slye.rewrite";
+export const REWRITE_WORKING_MESSAGE = "Rewriting AI-speak…";
 const NO_TARGET_MESSAGE = "There is no latest completed response to rewrite.";
 const DUPLICATE_MESSAGE = "The latest response already has a SLYE rewrite.";
 const IN_FLIGHT_MESSAGE = "SLYE is already rewriting the latest response.";
@@ -49,7 +50,16 @@ type ManualTargetInspection =
   | { kind: "in-flight"; prepared: PreparedRewriteRequest }
   | { kind: "ready"; prepared: PreparedRewriteRequest };
 
-export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boolean }): void {
+export type WithAutomaticRewriteProgress = (
+  ctx: ExtensionContext,
+  targetEntryId: string,
+  rewrite: (signal: AbortSignal | undefined) => Promise<RewriteOutcome>,
+) => Promise<RewriteOutcome>;
+
+export default function speakLikeYouEat(
+  pi: ExtensionAPI,
+  options?: { tabs?: boolean; withAutomaticRewriteProgress?: WithAutomaticRewriteProgress },
+): void {
   const tabs = options?.tabs !== false;
   let activeTab: SlyeTab = "rewrite";
   let hasShownStartupWarning = false;
@@ -142,19 +152,11 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
       }
 
       try {
-        ctx.ui.setWorkingMessage("Rewriting AI-speak…");
-        const outcome = await rewriteTarget(ctx, model, prepared, ctx.signal);
+        const outcome = await rewriteAutomatically(ctx, model, prepared);
         if (outcome.kind === "failed") {
           notifyProcessingWarning(ctx);
         }
-      } catch {
-        notifyProcessingWarning(ctx);
       } finally {
-        try {
-          ctx.ui.setWorkingMessage();
-        } catch {
-          notifyProcessingWarning(ctx);
-        }
         inFlightTargetEntryIds.delete(prepared.entryId);
       }
     } catch {
@@ -201,6 +203,22 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
       ctx.ui.notify(USAGE, "info");
     },
   });
+
+  async function rewriteAutomatically(
+    ctx: ExtensionContext,
+    model: UsableModel,
+    prepared: PreparedRewriteRequest,
+  ): Promise<RewriteOutcome> {
+    if (options?.withAutomaticRewriteProgress) {
+      return rewriteTarget(ctx, model, prepared, ctx.signal, options.withAutomaticRewriteProgress);
+    }
+    try {
+      ctx.ui.setWorkingMessage(REWRITE_WORKING_MESSAGE);
+      return await rewriteTarget(ctx, model, prepared, ctx.signal);
+    } finally {
+      ctx.ui.setWorkingMessage();
+    }
+  }
 
   async function rewriteLatestResponse(ctx: ExtensionCommandContext): Promise<void> {
     await ctx.waitForIdle();
@@ -249,7 +267,7 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
 
     try {
       const outcome = await ctx.ui.custom<RewriteOutcome>((tui, theme, _keybindings, done) => {
-        const loader = new BorderedLoader(tui, theme, "Rewriting AI-speak…");
+        const loader = new BorderedLoader(tui, theme, REWRITE_WORKING_MESSAGE);
         void rewriteTarget(ctx, model, inspection.prepared, loader.signal)
           .then(done)
           .catch(() => done({ kind: "failed" }));
@@ -327,6 +345,7 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
     model: UsableModel,
     prepared: PreparedRewriteRequest,
     signal: AbortSignal | undefined,
+    withProgress?: WithAutomaticRewriteProgress,
   ): Promise<RewriteOutcome> {
     try {
       const prompt = await loadEffectivePrompt(
@@ -347,7 +366,9 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
       const simplePrompt = prompt.kind === "valid" ? prompt.text : undefined;
 
       if (!tabs) {
-        const outcome = await completeRewrite(prepared.request, signal, complete, simplePrompt);
+        const generate = (requestSignal: AbortSignal | undefined) =>
+          completeRewrite(prepared.request, requestSignal, complete, simplePrompt);
+        const outcome = withProgress ? await withProgress(ctx, prepared.entryId, generate) : await generate(signal);
         if (outcome.kind !== "success") {
           return outcome;
         }
