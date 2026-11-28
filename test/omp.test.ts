@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   type AssistantMessage,
   type Context,
@@ -422,6 +423,38 @@ test("applies missing OMP context fallbacks and preserves an existing non-TUI mo
   assert.equal(provider.calls, 0);
   assert.deepEqual(runtime.sentMessages, []);
 });
+
+for (const mode of ["manual", "automatic"] as const) {
+  test(`reports the configured timeout for a slow ${mode} OMP rewrite`, async (t) => {
+    const directory = await setupConfiguredDirectory(t, mode === "automatic", 5);
+    const runtime = createExtension();
+    const target = assistant("complete response ".repeat(20));
+    const provider = new MockProvider();
+    const stream = t.mock.method(provider, "streamSimple", () => ({
+      result: async () => {
+        await delay(50);
+        return response("Late response.");
+      },
+    }));
+    const context = new BoundOmpContext({
+      cwd: directory,
+      modelRegistry: new MockModelRegistry(provider),
+      sessionManager: new MockSessionManager([messageEntry("target", target)]),
+    });
+
+    if (mode === "manual") {
+      await runtime.command("slye").handler("", context);
+    } else {
+      await runtime.handler("agent_end")({ type: "agent_end", messages: [target] }, context);
+    }
+
+    assert.equal(stream.mock.callCount(), 1);
+    assert.deepEqual(runtime.sentMessages, []);
+    assert.equal(context.ui.notifications.length, 1);
+    assert.equal(context.ui.notifications[0]?.type, "warning");
+    assert.match(context.ui.notifications[0]?.message ?? "", /timed out.*5\s*ms/i);
+  });
+}
 
 test("manually rewrites through bound OMP services and persists a custom message", async (t) => {
   const directory = await setupConfiguredDirectory(t, false);
@@ -964,7 +997,11 @@ function mockModel(overrides: Partial<MockModel> = {}): MockModel {
   };
 }
 
-async function setupConfiguredDirectory(t: test.TestContext, enabled: boolean): Promise<string> {
+async function setupConfiguredDirectory(
+  t: test.TestContext,
+  enabled: boolean,
+  rewriteTimeoutMs?: number,
+): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "slye-omp-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -973,6 +1010,7 @@ async function setupConfiguredDirectory(t: test.TestContext, enabled: boolean): 
   await writeConfigAtomically(join(directory, "agent", "slye.json"), {
     enabled,
     model: { provider: "test", id: "model" },
+    rewriteTimeoutMs,
   });
   return join(directory, "project");
 }

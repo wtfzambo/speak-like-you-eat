@@ -42,6 +42,7 @@ type SlyePaths = {
 
 type PiModel = NonNullable<ReturnType<ExtensionContext["modelRegistry"]["find"]>>;
 type UsableModel = { model: PiModel; thinkingLevel: ThinkingLevel };
+type RewriteSettings = { model: PiModel; rewriteTimeoutMs?: number };
 type RewriteEntryData = { display: string; rewrite?: string; targetEntryId?: string; modelName?: string };
 type ManualTargetInspection =
   | { kind: "no-target" }
@@ -130,8 +131,8 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
         return;
       }
 
-      const model = resolveUsableModel(ctx, effectiveConfig.config.model);
-      if (model === undefined) {
+      const settings = resolveRewriteSettings(ctx, effectiveConfig.config);
+      if (settings === undefined) {
         return;
       }
 
@@ -143,10 +144,8 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
 
       try {
         ctx.ui.setWorkingMessage("Rewriting AI-speak…");
-        const outcome = await rewriteTarget(ctx, model, prepared, ctx.signal);
-        if (outcome.kind === "failed") {
-          notifyProcessingWarning(ctx);
-        }
+        const outcome = await rewriteTarget(ctx, settings, prepared, ctx.signal);
+        reportRewriteOutcome(ctx, outcome);
       } catch {
         notifyProcessingWarning(ctx);
       } finally {
@@ -220,13 +219,10 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
       return;
     }
 
-    let model =
-      effectiveConfig.kind === "valid" && effectiveConfig.config.model !== undefined
-        ? resolveUsableModel(ctx, effectiveConfig.config.model)
-        : undefined;
-    if (model === undefined) {
-      model = await chooseAndSaveModel(ctx, false);
-      if (model === undefined) {
+    let settings = effectiveConfig.kind === "valid" ? resolveRewriteSettings(ctx, effectiveConfig.config) : undefined;
+    if (settings === undefined) {
+      settings = await chooseAndSaveModel(ctx, false);
+      if (settings === undefined) {
         return;
       }
 
@@ -250,15 +246,13 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
     try {
       const outcome = await ctx.ui.custom<RewriteOutcome>((tui, theme, _keybindings, done) => {
         const loader = new BorderedLoader(tui, theme, "Rewriting AI-speak…");
-        void rewriteTarget(ctx, model, inspection.prepared, loader.signal)
+        void rewriteTarget(ctx, settings, inspection.prepared, loader.signal)
           .then(done)
           .catch(() => done({ kind: "failed" }));
         return loader;
       });
 
-      if (outcome.kind === "failed") {
-        notifyProcessingWarning(ctx);
-      }
+      reportRewriteOutcome(ctx, outcome);
     } catch {
       notifyProcessingWarning(ctx);
     } finally {
@@ -324,7 +318,7 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
 
   async function rewriteTarget(
     ctx: ExtensionContext,
-    model: UsableModel,
+    { model, rewriteTimeoutMs }: RewriteSettings,
     prepared: PreparedRewriteRequest,
     signal: AbortSignal | undefined,
   ): Promise<RewriteOutcome> {
@@ -342,12 +336,11 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
         return { kind: "failed" };
       }
 
-      const complete: CompleteRewrite = (request, options) =>
-        completeModel(ctx.modelRegistry, model.model, request, options);
+      const complete: CompleteRewrite = (request, options) => completeModel(ctx.modelRegistry, model, request, options);
       const simplePrompt = prompt.kind === "valid" ? prompt.text : undefined;
 
       if (!tabs) {
-        const outcome = await completeRewrite(prepared.request, signal, complete, simplePrompt);
+        const outcome = await completeRewrite(prepared.request, signal, complete, simplePrompt, rewriteTimeoutMs);
         if (outcome.kind !== "success") {
           return outcome;
         }
@@ -355,18 +348,24 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
         await pi.appendEntry<RewriteEntryData>(REWRITE_ENTRY_TYPE, {
           display: outcome.display,
           targetEntryId: prepared.entryId,
-          modelName: getModelDisplayName(model.model),
+          modelName: getModelDisplayName(model),
         });
         completedTargetEntryIds.add(prepared.entryId);
         return outcome;
       }
 
       const [simple, rewrite] = await Promise.all([
-        completeRewrite(prepared.request, signal, complete, simplePrompt),
-        completeRewrite(prepared.request, signal, complete, ELI5_SYSTEM_PROMPT),
+        completeRewrite(prepared.request, signal, complete, simplePrompt, rewriteTimeoutMs),
+        completeRewrite(prepared.request, signal, complete, ELI5_SYSTEM_PROMPT, rewriteTimeoutMs),
       ]);
       if (simple.kind === "cancelled" || rewrite.kind === "cancelled") {
         return { kind: "cancelled" };
+      }
+      if (simple.kind === "timedOut") {
+        return simple;
+      }
+      if (rewrite.kind === "timedOut") {
+        return rewrite;
       }
       if (simple.kind !== "success" || rewrite.kind !== "success") {
         return { kind: "failed" };
@@ -376,7 +375,7 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
         display: simple.display,
         rewrite: rewrite.display,
         targetEntryId: prepared.entryId,
-        modelName: getModelDisplayName(model.model),
+        modelName: getModelDisplayName(model),
       });
       completedTargetEntryIds.add(prepared.entryId);
       return simple;
@@ -402,9 +401,20 @@ export default function speakLikeYouEat(pi: ExtensionAPI, options?: { tabs?: boo
     hasShownProcessingWarning = true;
     ctx.ui.notify(message, "warning");
   }
+
+  function reportRewriteOutcome(ctx: ExtensionContext, outcome: RewriteOutcome): void {
+    if (outcome.kind === "timedOut") {
+      notifyProcessingWarning(ctx, `SLYE rewrite timed out after ${outcome.timeoutMs} ms.`);
+    } else if (outcome.kind === "failed") {
+      notifyProcessingWarning(ctx);
+    }
+  }
 }
 
-async function chooseAndSaveModel(ctx: ExtensionCommandContext, enabled: boolean): Promise<UsableModel | undefined> {
+async function chooseAndSaveModel(
+  ctx: ExtensionCommandContext,
+  enabled: boolean,
+): Promise<RewriteSettings | undefined> {
   const scopedCandidates = selectModelCandidates(
     ctx.scopedModels.map(({ model }) => model),
     (model) => ctx.modelRegistry.hasConfiguredAuth(model),
@@ -436,8 +446,10 @@ async function chooseAndSaveModel(ctx: ExtensionCommandContext, enabled: boolean
     return undefined;
   }
 
-  const config: SlyeConfig = enabled ? { enabled: true, model } : { enabled: false, model };
   const paths = getConfigPaths(ctx);
+  const targetPath = selectedScope === MODEL_SCOPE_PROJECT ? paths.project : paths.global;
+  const previous = await readConfig(targetPath);
+  const config: SlyeConfig = { ...(previous.kind === "valid" ? previous.config : {}), enabled, model };
   let saved = false;
 
   if (selectedScope === MODEL_SCOPE_PROJECT) {
@@ -447,7 +459,7 @@ async function chooseAndSaveModel(ctx: ExtensionCommandContext, enabled: boolean
     saved = await saveGlobalConfig(ctx, paths, projectTrusted, config, formatModelCandidate(selected));
   }
 
-  return saved ? usableModel : undefined;
+  return saved ? { model: usableModel.model, rewriteTimeoutMs: config.rewriteTimeoutMs } : undefined;
 }
 
 async function saveGlobalConfig(
@@ -502,8 +514,7 @@ async function turnOff(ctx: ExtensionCommandContext): Promise<void> {
     return;
   }
   const path = effectiveConfig.kind === "valid" ? effectiveConfig.path : getConfigPaths(ctx).global;
-  const model = effectiveConfig.kind === "valid" ? effectiveConfig.config.model : undefined;
-  const config: SlyeConfig = model === undefined ? { enabled: false } : { enabled: false, model };
+  const config: SlyeConfig = { ...(effectiveConfig.kind === "valid" ? effectiveConfig.config : {}), enabled: false };
 
   try {
     await writeConfigAtomically(path, config);
@@ -529,7 +540,7 @@ async function turnOn(ctx: ExtensionCommandContext): Promise<void> {
       await saveModelConfig(
         ctx,
         effectiveConfig.path,
-        { enabled: true, model },
+        { ...effectiveConfig.config, enabled: true, model },
         scope,
         formatModelCandidate({ ...model, thinkingLevel: usableModel.thinkingLevel }),
       );
@@ -640,4 +651,9 @@ function resolveUsableModel(ctx: ExtensionContext, reference: ModelReference): U
   }
 
   return { model, thinkingLevel };
+}
+
+function resolveRewriteSettings(ctx: ExtensionContext, config: SlyeConfig): RewriteSettings | undefined {
+  const usable = config.model === undefined ? undefined : resolveUsableModel(ctx, config.model);
+  return usable === undefined ? undefined : { model: usable.model, rewriteTimeoutMs: config.rewriteTimeoutMs };
 }

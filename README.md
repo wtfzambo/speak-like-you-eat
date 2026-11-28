@@ -45,6 +45,12 @@ omp plugin install speak-like-you-eat
 | `/slye on` | Enable automatic rewriting, or choose a model and enable it when no usable model is saved. |
 | `/slye off` | Disable automatic rewriting; manual `/slye` remains available. |
 
+### Rewrite timeout
+
+SLYE waits up to 45 seconds for each rewrite request. To allow two minutes, add `"rewriteTimeoutMs": 120000` to your existing `slye.json`, alongside `enabled` and `model`. Use a whole number of milliseconds from 1 to 2147483647. The setting applies to manual and automatic rewrites, including both Pi tabs.
+
+Edit `slye.json` in the host's agent directory (normally `~/.pi/agent/` or `~/.omp/agent/`) or in the project's `.pi/` or `.omp/` directory. A trusted project's file takes precedence as a whole. If that file omits `rewriteTimeoutMs`, the project uses 45 seconds.
+
 ### ELI5 and Light tabs (Pi)
 
 On Pi, each card holds two versions of the rewrite, shown as tabs on its heading line:

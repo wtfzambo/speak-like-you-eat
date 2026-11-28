@@ -3,21 +3,16 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export const CONFIG_FILENAME = "slye.json";
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export type ModelReference = {
   provider: string;
   id: string;
 };
 
-export type SlyeConfig =
-  | {
-      enabled: false;
-      model?: ModelReference;
-    }
-  | {
-      enabled: true;
-      model: ModelReference;
-    };
+export type SlyeConfig = ({ enabled: false; model?: ModelReference } | { enabled: true; model: ModelReference }) & {
+  rewriteTimeoutMs?: number;
+};
 
 export type ConfigReadResult =
   | { kind: "missing"; path: string }
@@ -35,7 +30,7 @@ export function parseConfig(value: unknown): SlyeConfig | undefined {
   }
 
   const keys = Object.keys(value);
-  if (keys.some((key) => key !== "enabled" && key !== "model")) {
+  if (keys.some((key) => key !== "enabled" && key !== "model" && key !== "rewriteTimeoutMs")) {
     return undefined;
   }
 
@@ -43,16 +38,24 @@ export function parseConfig(value: unknown): SlyeConfig | undefined {
     return undefined;
   }
 
-  const model = value.model === undefined ? undefined : parseModelReference(value.model);
-  if (value.model !== undefined && model === undefined) {
+  const { rewriteTimeoutMs } = value;
+  if (
+    rewriteTimeoutMs !== undefined &&
+    (typeof rewriteTimeoutMs !== "number" ||
+      !Number.isInteger(rewriteTimeoutMs) ||
+      rewriteTimeoutMs < 1 ||
+      rewriteTimeoutMs > MAX_TIMER_DELAY_MS)
+  ) {
     return undefined;
   }
+  const timeout = rewriteTimeoutMs === undefined ? {} : { rewriteTimeoutMs };
 
-  if (value.enabled) {
-    return model === undefined ? undefined : { enabled: true, model };
+  const model = value.model === undefined ? undefined : parseModelReference(value.model);
+  if (model === undefined) {
+    return value.enabled || value.model !== undefined ? undefined : { enabled: false, ...timeout };
   }
 
-  return model === undefined ? { enabled: false } : { enabled: false, model };
+  return { enabled: value.enabled, model, ...timeout };
 }
 
 export async function readConfig(path: string): Promise<ConfigReadResult> {

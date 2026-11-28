@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   type AgentEndEvent,
   type EntryRenderer,
@@ -103,6 +104,7 @@ function createContext(options: {
   onGetBranch?: () => void;
   customInputBatches?: string[][];
   selectAnswers?: Array<string | undefined>;
+  confirmAnswer?: boolean;
   onCustomComponent?: (component: CustomComponent) => void;
   throwWhenOpeningCustom?: boolean | number;
   throwWhenSettingWorkingMessage?: boolean | number;
@@ -215,7 +217,7 @@ function createContext(options: {
         return selectAnswers.shift();
       },
       async confirm(): Promise<boolean> {
-        return false;
+        return options.confirmAnswer ?? false;
       },
     },
     waitForIdle: async () => {
@@ -683,6 +685,48 @@ test("processes a duplicate target event only once", async (t) => {
   assert.equal(extension.appendedEntries.length, 1);
 });
 
+for (const mode of ["automatic", "manual"] as const) {
+  test(`the ${mode} rewrite times out both Pi tabs at the configured deadline`, async (t) => {
+    const directory = await setupConfiguredDirectory(t, mode === "automatic", 120_000);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const target = longAssistant();
+    const extension = createExtension();
+    const signals: AbortSignal[] = [];
+    const started = Promise.withResolvers<void>();
+    const provider = Promise.withResolvers<unknown>();
+    const { context, notifications } = createContext({
+      cwd: directory,
+      branch: [entry("target", target)],
+      complete(_model, _request, options) {
+        signals.push(options.signal);
+        started.resolve();
+        return provider.promise;
+      },
+    });
+    const finished =
+      mode === "manual"
+        ? extension.command.handler("", context)
+        : extension.endAgent({ type: "agent_end", messages: [target] } as AgentEndEvent, context);
+    await Promise.race([started.promise, finished]);
+
+    t.mock.timers.tick(119_999);
+    const beforeDeadline = signals.map((signal) => signal.aborted);
+    t.mock.timers.tick(1);
+    provider.resolve(response("stop", [text("Late response.")]));
+    await finished;
+
+    assert.deepEqual(beforeDeadline, [false, false]);
+    assert.deepEqual(
+      signals.map((signal) => signal.aborted),
+      [true, true],
+    );
+    assert.deepEqual(extension.appendedEntries, []);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0]?.type, "warning");
+    assert.match(notifications[0]?.message ?? "", /timed out.*120000/i);
+  });
+}
+
 test("cancels one tab rewrite while the other succeeds without a warning", async (t) => {
   const directory = await setupConfiguredDirectory(t, true);
   const target = longAssistant();
@@ -962,10 +1006,10 @@ test("manual command stops before configuration without a completed response and
   assert.equal(print.completionCalls, 0);
 });
 
-test("manual picker saves a replacement as disabled and cancellation leaves configuration alone", async (t) => {
+test("manual picker uses the saved scope's timeout immediately and cancellation leaves configuration alone", async (t) => {
   const directory = await setupConfiguredDirectory(t, true);
   const configPath = join(process.env.PI_CODING_AGENT_DIR ?? "", "slye.json");
-  const oldConfig = { enabled: true, model: { provider: "old", id: "gone" } } as const;
+  const oldConfig = { enabled: true, model: { provider: "old", id: "gone" }, rewriteTimeoutMs: 5 } as const;
   await writeConfigAtomically(configPath, oldConfig);
   const savedContents = await readFile(configPath, "utf8");
   const target = longAssistant([text("Short response.")]);
@@ -982,15 +1026,28 @@ test("manual picker saves a replacement as disabled and cancellation leaves conf
   assert.equal(await readFile(configPath, "utf8"), savedContents);
   assert.deepEqual(scopeCancelled.selectedTitles, ["Save SLYE model for"]);
 
+  await writeConfigAtomically(join(directory, ".pi", "slye.json"), { ...oldConfig, rewriteTimeoutMs: 120_000 });
   const selected = createContext({
     cwd: directory,
     branch,
+    projectTrusted: true,
     customInputBatches: [["\r"], []],
     selectAnswers: ["All projects"],
+    confirmAnswer: true,
+    async complete() {
+      await delay(50);
+      return response("stop", [text("Late response.")]);
+    },
   });
   await extension.command.handler("", selected.context);
-  assert.deepEqual(await readConfigFile(configPath), { enabled: false, model: { provider: "test", id: "model" } });
+  assert.deepEqual(await readConfigFile(configPath), {
+    enabled: false,
+    model: { provider: "test", id: "model" },
+    rewriteTimeoutMs: 5,
+  });
   assert.equal(selected.completionCalls, 2);
+  assert.deepEqual(extension.appendedEntries, []);
+  assert.match(selected.notifications.find(({ type }) => type === "warning")?.message ?? "", /timed out.*5\s*ms/i);
 });
 
 test("manual picker revalidates a changed target after saving an absent configuration", async (t) => {
@@ -1421,7 +1478,11 @@ test("renders legacy cards without tabs and ignores malformed entries", () => {
   );
 });
 
-async function setupConfiguredDirectory(t: test.TestContext, enabled: boolean): Promise<string> {
+async function setupConfiguredDirectory(
+  t: test.TestContext,
+  enabled: boolean,
+  rewriteTimeoutMs?: number,
+): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "slye-display-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -1430,6 +1491,7 @@ async function setupConfiguredDirectory(t: test.TestContext, enabled: boolean): 
   await writeConfigAtomically(join(directory, "agent", "slye.json"), {
     enabled,
     model: { provider: "test", id: "model" },
+    rewriteTimeoutMs,
   });
   return join(directory, "project");
 }

@@ -33,13 +33,26 @@ test("validates the strict enabled and disabled configuration schema", () => {
   }
 });
 
+test("accepts rewrite timeouts in Node's integer timer range for enabled and disabled configurations", () => {
+  for (const rewriteTimeoutMs of [1, 120_000, 2_147_483_647]) {
+    for (const base of [enabledConfig, { enabled: false }]) {
+      const config = { ...base, rewriteTimeoutMs };
+      assert.deepEqual(parseConfig(config), config);
+    }
+  }
+  for (const rewriteTimeoutMs of [0, -1, 1.5, 2_147_483_648, "120000", null, false, Number.NaN, Infinity]) {
+    assert.equal(parseConfig({ ...enabledConfig, rewriteTimeoutMs }), undefined);
+  }
+});
+
 test("uses trusted project configuration as a complete override", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "slye-config-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
 
   const globalPath = join(directory, "global.json");
   const projectPath = join(directory, "project.json");
-  await writeConfigAtomically(globalPath, { enabled: false });
+  const globalConfig = { enabled: false, rewriteTimeoutMs: 120_000 } as const;
+  await writeConfigAtomically(globalPath, globalConfig);
   await writeConfigAtomically(projectPath, enabledConfig);
 
   assert.deepEqual(await loadEffectiveConfig(globalPath, projectPath, true), {
@@ -52,7 +65,7 @@ test("uses trusted project configuration as a complete override", async (t) => {
     kind: "valid",
     path: globalPath,
     scope: "global",
-    config: { enabled: false },
+    config: globalConfig,
   });
 });
 
