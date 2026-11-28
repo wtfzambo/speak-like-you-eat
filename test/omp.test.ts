@@ -16,6 +16,7 @@ import {
   type ExtensionAPI,
   initTheme,
   type SessionEntry,
+  type TerminalInputHandler,
 } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { writeConfigAtomically } from "../src/config.ts";
@@ -155,10 +156,10 @@ class MockProvider {
   readonly reasoning: Array<ThinkingLevel | undefined> = [];
   readonly signals: AbortSignal[] = [];
   calls = 0;
-  #display: string;
+  result: () => Promise<unknown>;
 
   constructor(display = "Plain response.") {
-    this.#display = display;
+    this.result = async () => response(display);
   }
 
   streamSimple(
@@ -171,9 +172,7 @@ class MockProvider {
     this.models.push(model);
     this.reasoning.push(options.reasoning);
     this.signals.push(options.signal);
-    return {
-      result: async () => response(this.#display),
-    };
+    return { result: this.result };
   }
 }
 
@@ -226,7 +225,8 @@ class MockSessionManager {
 class MockUi {
   readonly notifications: Notification[] = [];
   readonly selectedScopes: Array<{ title: string; options: string[] }> = [];
-  readonly workingMessages: Array<string | undefined> = [];
+  readonly widgets = new Map<string, string[]>();
+  terminalInput?: TerminalInputHandler;
   #customInputs: string[][];
   #selectAnswers: Array<string | undefined>;
 
@@ -239,8 +239,22 @@ class MockUi {
     this.notifications.push({ message, type });
   }
 
-  setWorkingMessage(message?: string): void {
-    this.workingMessages.push(message);
+  // OMP's primary working row has already been removed when agent_end is delivered.
+  setWorkingMessage(): void {}
+
+  setWidget(key: string, content: string[] | undefined): void {
+    if (content === undefined) {
+      this.widgets.delete(key);
+    } else {
+      this.widgets.set(key, content);
+    }
+  }
+
+  onTerminalInput(handler: TerminalInputHandler): () => void {
+    this.terminalInput = handler;
+    return () => {
+      this.terminalInput = undefined;
+    };
   }
 
   custom<T>(
@@ -843,7 +857,8 @@ test("automatically rewrites once with a missing OMP signal", async (t) => {
   assert.equal(provider.calls, 1);
   assert.equal(provider.signals.length, 1);
   assert.ok(provider.signals[0] instanceof AbortSignal);
-  assert.deepEqual(context.ui.workingMessages, ["Rewriting AI-speak…"]);
+  assert.equal(context.ui.widgets.size, 0);
+  assert.equal(context.ui.terminalInput, undefined);
   assert.equal(runtime.continuationRequests, 0);
   assert.equal(runtime.scheduledTimerCount, 1);
   assert.deepEqual(runtime.sentMessages, []);
@@ -851,9 +866,42 @@ test("automatically rewrites once with a missing OMP signal", async (t) => {
   runtime.finishStreaming();
   await settleBackgroundWork();
 
-  assert.deepEqual(context.ui.workingMessages, ["Rewriting AI-speak…", undefined]);
+  assert.equal(context.ui.widgets.size, 0);
   assert.deepEqual(runtime.sentMessages, [rewriteMessage("Plain automatic response.", "target")]);
   assert.deepEqual(runtime.sendOptions, [{ triggerTurn: false, deliverAs: "nextTurn" }]);
+});
+
+test("shows automatic rewrite progress after the primary turn and clears it on Escape", async (t) => {
+  const directory = await setupConfiguredDirectory(t, true);
+  const provider = new MockProvider();
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<unknown>();
+  provider.result = () => {
+    started.resolve();
+    return pending.promise;
+  };
+  t.after(() => pending.resolve(response("Late response.")));
+  const target = assistant("complete response ".repeat(20));
+  const context = new BoundOmpContext({
+    cwd: directory,
+    modelRegistry: new MockModelRegistry(provider),
+    sessionManager: new MockSessionManager([messageEntry("target", target)]),
+  });
+  const runtime = createExtension();
+
+  const rewrite = runtime.handler("agent_end")({ type: "agent_end", messages: [target] }, context);
+  await started.promise;
+  assert.deepEqual([...context.ui.widgets.values()], [["Rewriting AI-speak…"]]);
+  assert.notEqual(context.ui.terminalInput?.("x")?.consume, true);
+  assert.equal(provider.signals[0]?.aborted, false);
+  context.ui.terminalInput?.("\u001b");
+  assert.equal(provider.signals[0]?.aborted, true);
+  await rewrite;
+
+  assert.equal(context.ui.widgets.size, 0);
+  assert.equal(context.ui.terminalInput, undefined);
+  assert.deepEqual(context.ui.notifications, []);
+  assert.deepEqual(runtime.sentMessages, []);
 });
 
 test("warns on a synchronous OMP send rejection and leaves the target manually retryable", async (t) => {
@@ -876,6 +924,7 @@ test("warns on a synchronous OMP send rejection and leaves the target manually r
   await settleBackgroundWork();
 
   assert.equal(provider.calls, 1);
+  assert.equal(context.ui.widgets.size, 0);
   assert.deepEqual(runtime.sentMessages, []);
   assert.deepEqual(context.ui.notifications, [{ message: "SLYE could not create a rewrite.", type: "warning" }]);
 
